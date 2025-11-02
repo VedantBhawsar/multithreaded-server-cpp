@@ -19,6 +19,7 @@
 #include <thread>
 #include <vector>
 #include <filesystem>
+#include "database.hpp"
 
 namespace fs = std::filesystem;
 
@@ -132,6 +133,46 @@ void get(ThreadPool &pool, int client_fd, const std::string &path)
   close(client_fd);
 }
 
+void post(ThreadPool &pool, int client_fd, const std::string &path, const std::string &body)
+{
+  auto *db = DatabaseManager::getInstance();
+
+  // Find the position of name and email in the body string
+  size_t name_pos = body.find("\"name\":\"");
+  size_t email_pos = body.find("\"email\":\"");
+  size_t password_pos = body.find("\"password\":\"");
+
+  if (name_pos == std::string::npos || email_pos == std::string::npos || password_pos == std::string::npos)
+  {
+    // Handle error case
+    std::string error = "Invalid request body";
+    write(client_fd, error.c_str(), error.length());
+    close(client_fd);
+    return;
+  }
+
+  // Extract name and email
+  name_pos += 8;  // Length of "\"name\":\""
+  email_pos += 9; // Length of "\"email\":\""
+
+  size_t name_end = body.find("\"", name_pos);
+  size_t email_end = body.find("\"", email_pos);
+
+  std::string name = body.substr(name_pos, name_end - name_pos);
+  std::string email = body.substr(email_pos, email_end - email_pos);
+
+  auto doc = make_document(
+      kvp("name", name),
+      kvp("email", email),
+      kvp("password", body.substr(password_pos + 12, body.find("\"", password_pos + 12) - (password_pos + 12))));
+
+  auto id = db->insertDocument(doc.view());
+  if (id)
+  {
+    std::cout << "Inserted user profile with ID: " << *id << std::endl;
+  }
+}
+
 void handle_client(ThreadPool &pool, int client_fd)
 {
   char buffer[8192];
@@ -154,6 +195,29 @@ void handle_client(ThreadPool &pool, int client_fd)
   {
     std::cout << "Handling GET request for " << path << std::endl;
     get(pool, client_fd, path);
+    return;
+  }
+  else if (method == "POST")
+  {
+    std::cout << "Handling POST request for " << path << std::endl;
+    // Read headers to find Content-Length
+    std::string line;
+    size_t content_length = 0;
+    while (std::getline(ss, line) && line != "\r")
+    {
+      if (line.find("Content-Length:") != std::string::npos)
+      {
+        content_length = std::stoul(line.substr(16));
+      }
+    }
+    // Read body
+    std::string body;
+    if (content_length > 0)
+    {
+      body.resize(content_length);
+      ss.read(&body[0], content_length);
+    }
+    post(pool, client_fd, path, body);
     return;
   }
   else
@@ -196,13 +260,14 @@ void handle_client(ThreadPool &pool, int client_fd)
 
 int main(int argc, char *argv[])
 {
-  if (argc != 3)
+  if (argc != 4)
   {
-    std::cerr << "Usage: " << argv[0] << " <port> <num_workers>\n";
+    std::cerr << "Usage: " << argv[0] << " <port> <num_workers> <mongo_url>\n";
     return 1;
   }
   int port = std::stoi(argv[1]);
   int num_workers = std::stoi(argv[2]);
+  std::string mongo_url = argv[3];
 
   int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
   if (listen_fd < 0)
@@ -231,7 +296,9 @@ int main(int argc, char *argv[])
   }
 
   ThreadPool pool(num_workers);
-  std::cout << "ThreadPool server listening on " << port << " with " << num_workers << " workers\n";
+  auto *db = DatabaseManager::getInstance(mongo_url, "users", "profiles");
+  std::cout
+      << "ThreadPool server listening on " << port << " with " << num_workers << " workers\n";
   loadRoutes(pool, "./templates");
 
   while (true)
